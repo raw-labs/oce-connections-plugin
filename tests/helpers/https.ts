@@ -25,7 +25,7 @@ const tokens = z.object({
   refresh_token: z.string().min(1),
   token_type: z.literal("Bearer"),
   expires_in: z.number().int().positive().max(300),
-  scope: z.literal("connections"),
+  scope: z.enum(["connections.read", "connections.read connections.write"]),
 });
 export type Tokens = z.infer<typeof tokens>;
 
@@ -37,6 +37,7 @@ export async function fixture(
     backend: string,
     issuer: string,
   ) => Promise<void>,
+  publicOrigin?: string,
 ) {
   const directory = await mkdtemp(join(tmpdir(), "oce-connections-"));
   const certPath = join(directory, "cert.pem");
@@ -57,7 +58,7 @@ export async function fixture(
       "-subj",
       "/CN=localhost",
       "-addext",
-      "subjectAltName=IP:127.0.0.1",
+      "subjectAltName=IP:127.0.0.1,DNS:connections.example.com",
       "-days",
       "1",
       "-out",
@@ -75,7 +76,7 @@ export async function fixture(
   const temporary = tcpServer();
   const port = await listen(temporary);
   await new Promise<void>((resolve) => temporary.close(() => resolve()));
-  const origin = `https://127.0.0.1:${port}`;
+  const origin = publicOrigin ?? `https://127.0.0.1:${port}`;
   const provider = createServer(tls, (req, res) => {
     handle(req, res, backend, origin).catch((error: unknown) => {
       errors.push(error);
@@ -98,16 +99,25 @@ export async function fixture(
       listenPort: port,
       tls: { cert: certPath, key: keyPath },
       composioOrigin: backend,
+      resources: ["github", "slack"].map((connectorId) => ({
+        connectorId,
+        url: origin + "/mcp/" + connectorId,
+        readActions: [
+          connectorId.toUpperCase() + "_READ_ACCOUNT",
+          connectorId.toUpperCase() + "_GET_NAME",
+        ],
+        writeActions: connectorId === "github" ? ["GITHUB_CREATE_ISSUE"] : [],
+      })),
       oauthClients: [
         {
           id: clientId,
-          connectorIds: ["github", "slack"],
+          resources: [origin + "/mcp/github", origin + "/mcp/slack"],
           secretEnv: "TEST_OCE_SECRET",
           redirectUris: [redirectUri],
         },
         {
           id: "other-oce",
-          connectorIds: ["github"],
+          resources: [origin + "/mcp/github"],
           secretEnv: "TEST_OCE_OTHER_SECRET",
           redirectUris: [redirectUri],
         },
@@ -133,10 +143,14 @@ export async function fixture(
   }
   t.after(() => stop());
   async function start() {
-    child = spawn(process.execPath, ["dist/main.js", config], {
-      env: serviceEnv,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    child = spawn(
+      process.execPath,
+      [process.env.CONNECTIONS_TEST_ENTRY ?? "dist/main.js", config],
+      {
+        env: serviceEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
     const running = child;
     running.stderr?.on("data", (data: Buffer) => logs.push(data.toString()));
     await new Promise<void>((resolve, reject) => {
@@ -157,7 +171,7 @@ export async function fixture(
     });
   }
   await start();
-  return { origin, database, certPath, logs, start, stop };
+  return { origin, port, database, certPath, config, logs, start, stop };
 }
 
 async function listen(server: Server | ReturnType<typeof tcpServer>) {
@@ -173,20 +187,26 @@ export function authorization(origin: string, connector: string) {
   const state = randomBytes(16).toString("base64url");
   const url = new URL("/oauth/authorize", origin);
   url.search = new URLSearchParams({
-    connector,
+    resource: origin + "/mcp/" + connector,
     client_id: clientId,
     redirect_uri: redirectUri,
     response_type: "code",
     code_challenge_method: "S256",
     code_challenge: createHash("sha256").update(verifier).digest("base64url"),
     state,
-    scope: "connections",
+    scope: "connections.read",
   }).toString();
   return { url, verifier, state };
 }
 
-export async function startConsent(origin: string, connector: string) {
+export async function startConsent(
+  origin: string,
+  connector: string,
+  write = false,
+) {
   const params = authorization(origin, connector);
+  if (write)
+    params.url.searchParams.set("scope", "connections.read connections.write");
   const start = await fetch(params.url, { redirect: "manual" });
   assert.equal(start.status, 302);
   const consentUrl = location(start);
@@ -201,8 +221,12 @@ export async function consent(url: URL) {
   return location(response);
 }
 
-export async function authorizeCode(origin: string, connector: string) {
-  const started = await startConsent(origin, connector);
+export async function authorizeCode(
+  origin: string,
+  connector: string,
+  write = false,
+) {
+  const started = await startConsent(origin, connector, write);
   const callback = await consent(started.consentUrl);
   const complete = await fetch(callback, {
     headers: { cookie: started.cookie },
@@ -216,9 +240,14 @@ export async function authorizeCode(origin: string, connector: string) {
   );
   assert.equal(result.searchParams.get("existing"), "1");
   assert.equal(result.searchParams.get("state"), started.state);
+  assert.equal(result.searchParams.get("iss"), origin);
   const code = result.searchParams.get("code");
   assert.ok(code);
-  return { code, verifier: started.verifier };
+  return {
+    code,
+    verifier: started.verifier,
+    resource: origin + "/mcp/" + connector,
+  };
 }
 
 export async function tokenRequest(
@@ -233,10 +262,11 @@ export async function tokenRequest(
   });
 }
 
-export function codeFields(code: string, verifier: string) {
+export function codeFields(code: string, verifier: string, resource: string) {
   return {
     grant_type: "authorization_code",
     code,
+    resource,
     code_verifier: verifier,
     redirect_uri: redirectUri,
   };
@@ -260,9 +290,15 @@ export function respond(res: ServerResponse, payload: unknown) {
     .end(JSON.stringify(payload));
 }
 
-export async function enroll(origin: string, connector: string) {
-  const { code, verifier } = await authorizeCode(origin, connector);
-  return readTokens(await tokenRequest(origin, codeFields(code, verifier)));
+export async function enroll(origin: string, connector: string, write = false) {
+  const { code, verifier, resource } = await authorizeCode(
+    origin,
+    connector,
+    write,
+  );
+  return readTokens(
+    await tokenRequest(origin, codeFields(code, verifier, resource)),
+  );
 }
 
 export function revoke(

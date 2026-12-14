@@ -40,6 +40,7 @@
   "scripts": {
     "check": "prettier --check . && tsc --noEmit && pnpm test",
     "test": "pnpm build && node --import tsx --test tests/*.test.*",
+    "test:oce": "pnpm build && node --import tsx --test tests/oce.mjs",
     "build": "node scripts/build.mjs",
     "format": "prettier --write .",
     "artifact": "pnpm build && mkdir -p .local && npm pack --pack-destination .local",

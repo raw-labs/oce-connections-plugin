@@ -1,253 +1,420 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import {
+  Client,
+  StreamableHTTPClientTransport,
+} from "@modelcontextprotocol/client";
 import { z } from "zod";
 import { ComposioFixture } from "./helpers/composio.js";
-import { apiKey, enroll, fixture, revoke } from "./helpers/https.js";
+import {
+  apiKey,
+  clientSecret,
+  enroll,
+  fixture,
+  readTokens,
+  revoke,
+  tokenRequest,
+} from "./helpers/https.js";
+
+const version = "20261112_00";
+const read = "GITHUB_READ_ACCOUNT";
+const write = "GITHUB_CREATE_ISSUE";
+const commonTools = [
+  "connections_search",
+  "connections_describe",
+  "connections_call",
+  "connections_receipt",
+];
+const call = (
+  actionId: string,
+  requestId = randomUUID(),
+  args: object = {},
+) => ({
+  actionId,
+  version,
+  requestId,
+  arguments: args,
+});
+
+async function connect(url: string, token: string) {
+  const client = new Client({
+    name: "Connections integration",
+    version: "1.0.0",
+  });
+  await client.connect(
+    new StreamableHTTPClientTransport(new URL(url), {
+      requestInit: { headers: { authorization: "Bearer " + token } },
+    }),
+  );
+  return client;
+}
+
+async function invoke(
+  client: Client,
+  name: string,
+  args: Record<string, unknown> = {},
+  expectError = false,
+) {
+  const result = await client.callTool({ name, arguments: args });
+  assert.equal(result.isError === true, expectError);
+  return result.structuredContent ?? result.content;
+}
+
+function rpc(
+  url: string,
+  token: string | undefined,
+  name: string,
+  args: object,
+) {
+  return fetch(url, {
+    method: "POST",
+    headers: {
+      ...(token && { authorization: "Bearer " + token }),
+      accept: "application/json, text/event-stream",
+      "content-type": "application/json",
+      "mcp-protocol-version": "2025-11-25",
+    },
+    signal: AbortSignal.timeout(7000),
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, arguments: args },
+    }),
+  });
+}
 
 await test(
-  "HTTPS dispatch uses exact grants, stores receipts and never replays an interrupted mutation",
-  { timeout: 20_000 },
+  "remote MCP isolates two GitHub accounts and Slack, exact resources, scopes, renewal and receipts",
+  { timeout: 25000 },
   async (t) => {
     const provider = new ComposioFixture();
-    const upstreamRequests: string[] = [];
-    const service = await fixture(t, async (req, res, backend, issuer) => {
-      upstreamRequests.push(req.url ?? "");
-      await provider.handle(req, res, backend, issuer);
-    });
-    const github = await enroll(service.origin, "github");
-    const slack = await enroll(service.origin, "slack");
-    const version = "20261112_00";
-    const actionId = "GITHUB_READ_ACCOUNT";
-    const requestId = "a6ec6a48-e6b2-4099-a61a-8744a24d20d2";
-    const proposed = {
-      actionId,
-      version,
-      requestId,
-      arguments: { echo: { custom: 42 } },
-    };
-    const get = (path: string, token = github.access_token) =>
-      fetch(service.origin + path, {
-        headers: { authorization: `Bearer ${token}` },
-      });
-    const run = (params: object, token = github.access_token) =>
-      fetch(service.origin + "/v1/calls", {
-        method: "POST",
-        signal: AbortSignal.timeout(5_000),
-        headers: {
-          authorization: `Bearer ${token}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify(params),
-      });
-
-    upstreamRequests.length = 0;
-    assert.equal((await get("/v1/actions", github.refresh_token)).status, 401);
-    const cold = await run(proposed, slack.access_token);
-    assert.equal(cold.status, 409);
-    assert.deepEqual(await cold.json(), { error: "catalog_refresh_required" });
+    const service = await fixture(t, provider.handle);
+    const { origin } = service;
+    const github = origin + "/mcp/github";
+    const slack = origin + "/mcp/slack";
+    const work = await enroll(origin, "github", true);
+    const personal = await enroll(origin, "github");
+    const chat = await enroll(origin, "slack");
     assert.equal(
-      (await get("/v1/action?id=GITHUB_READ_ACCOUNT", slack.access_token))
+      new Set([...provider.accounts.values()].map((account) => account.user_id))
+        .size,
+      3,
+    );
+    assert.equal(work.scope, "connections.read connections.write");
+    for (const token of [undefined, work.refresh_token, chat.access_token]) {
+      const denied = await rpc(github, token, "connections_search", {});
+      assert.equal(denied.status, 401);
+      assert.match(
+        denied.headers.get("www-authenticate") ?? "",
+        /resource_metadata=/,
+      );
+    }
+    assert.equal(
+      (
+        await rpc(
+          github + "?connector=slack",
+          work.access_token,
+          "connections_search",
+          {},
+        )
+      ).status,
+      404,
+    );
+    assert.equal((await fetch(origin + "/v1/actions")).status, 404);
+    assert.equal(
+      (await fetch(github, { headers: { origin: "https://other.example" } }))
         .status,
-      409,
+      403,
     );
-    assert.deepEqual(upstreamRequests, []);
-    const catalog: unknown = await (await get("/v1/actions?limit=1")).json();
-    assert.ok(
-      catalog &&
-        typeof catalog === "object" &&
-        "items" in catalog &&
-        Array.isArray(catalog.items),
+    const requestId = randomUUID();
+    const clients = [];
+    const secrets = [apiKey, clientSecret];
+    for (const [index, tokens] of [work, personal, chat].entries()) {
+      const resource = index === 2 ? slack : github;
+      const actionId = index === 2 ? "SLACK_READ_ACCOUNT" : read;
+      const client = await connect(resource, tokens.access_token);
+      clients.push(client);
+      t.after(() => client.close());
+      secrets.push(tokens.access_token, tokens.refresh_token);
+      const { tools } = await client.listTools();
+      assert.deepEqual(
+        tools.map((tool) => tool.name).sort(),
+        [...commonTools, ...(index === 0 ? ["connections_write"] : [])].sort(),
+      );
+      const data = await invoke(client, "connections_search", {});
+      const actions = z
+        .object({
+          items: z.array(z.object({ id: z.string(), tool: z.string() })),
+        })
+        .parse(data).items;
+      assert.equal(actions.length, index === 0 ? 3 : 2);
+      assert.equal(
+        actions.some(
+          (item) => item.id === write && item.tool === "connections_write",
+        ),
+        index === 0,
+      );
+      assert.equal(
+        actions.some((item) => item.id.endsWith("_FORBIDDEN")),
+        false,
+      );
+      const description = await invoke(client, "connections_describe", {
+        actionId,
+      });
+      assert.equal(
+        z
+          .object({ action: z.object({ version: z.string() }) })
+          .parse(description).action.version,
+        version,
+      );
+      if (index !== 0)
+        await invoke(client, "connections_receipt", { requestId }, true);
+      const sent = await invoke(
+        client,
+        "connections_call",
+        call(actionId, requestId),
+      );
+      assert.deepEqual(
+        z.object({ result: z.object({ data: z.unknown() }) }).parse(sent).result
+          .data,
+        { account: "account-" + (index + 1), result: null },
+      );
+    }
+    const [first, second, third] = clients;
+    assert.ok(first && second && third);
+    assert.equal(provider.executions.length, 3);
+    const deniedWrite = await rpc(
+      github,
+      personal.access_token,
+      "connections_write",
+      call(write),
     );
-    assert.deepEqual(
-      catalog.items.map((item: { id: string }) => item.id),
-      [actionId],
+    assert.match(await deniedWrite.text(), /"isError":true|"error":/);
+    await invoke(second, "connections_call", call(write), true);
+    await invoke(first, "connections_call", call(write), true);
+    await invoke(first, "connections_write", call(read), true);
+    await invoke(
+      first,
+      "connections_describe",
+      { actionId: "GITHUB_FORBIDDEN" },
+      true,
     );
-    assert.equal((await get("/v1/actions", slack.access_token)).status, 200);
-    upstreamRequests.length = 0;
-    assert.equal(
-      (await get("/v1/action?id=COMPOSIO_PROXY_EXECUTE")).status,
-      404,
+    await invoke(third, "connections_call", call(read), true);
+    await invoke(
+      first,
+      "connections_call",
+      { ...call(read), version: "stale" },
+      true,
     );
-    assert.equal(
-      (await get("/v1/action?id=GITHUB_CUSTOM_API_CALL")).status,
-      404,
-    );
-    assert.equal((await run(proposed, slack.access_token)).status, 404);
-    assert.equal((await run({ ...proposed, version: "stale" })).status, 409);
-    assert.equal(
-      (await run({ ...proposed, connected_account_id: "account-2" })).status,
-      400,
-    );
-    assert.equal((await run({ ...proposed, toolkit: "slack" })).status, 400);
-    assert.equal(
-      (await run({ ...proposed, upstreamUrl: "https://example.test" })).status,
-      400,
-    );
-    assert.deepEqual(upstreamRequests, []);
-    assert.equal(provider.executions.length, 0);
-
-    const [first, duplicate] = await Promise.all([
-      run(proposed),
-      run({ ...proposed, requestId: requestId.toUpperCase() }),
+    for (const override of [
+      "connected_account_id",
+      "user_id",
+      "toolkit",
+      "upstreamUrl",
+      "credential",
+    ]) {
+      const response = await rpc(
+        github,
+        work.access_token,
+        "connections_call",
+        { ...call(read), [override]: "forbidden" },
+      );
+      assert.match(await response.text(), /"isError":true|"error":/);
+    }
+    assert.equal(provider.executions.length, 3);
+    const mutation = call(write);
+    const results = await Promise.all([
+      invoke(first, "connections_write", mutation),
+      invoke(first, "connections_write", {
+        ...mutation,
+        requestId: mutation.requestId.toUpperCase(),
+      }),
     ]);
-    const outcome: unknown = await first.json();
-    assert.deepEqual(outcome, {
-      requestId,
-      actionId,
-      version,
-      status: "succeeded",
-      detail: null,
-      result: {
-        kind: "inline",
-        data: { account: "account-1", result: { custom: 42 } },
-      },
-    });
-    assert.deepEqual(await duplicate.json(), outcome);
-    assert.equal(provider.executions.length, 1);
-    assert.deepEqual(
-      await (
-        await get(`/v1/calls?requestId=${requestId.toUpperCase()}`)
-      ).json(),
-      outcome,
+    assert.deepEqual(results[0], results[1]);
+    assert.equal(provider.executions.length, 4);
+    await invoke(
+      first,
+      "connections_write",
+      { ...mutation, arguments: { changed: true } },
+      true,
     );
-    assert.equal((await run({ ...proposed, arguments: {} })).status, 409);
-    assert.equal(
-      (await get(`/v1/calls?requestId=${requestId}`, slack.access_token))
-        .status,
-      404,
+    const reflected = JSON.stringify(
+      await invoke(
+        first,
+        "connections_call",
+        call(read, randomUUID(), { mode: "reflect" }),
+      ),
     );
-
-    const reflected = await (
-      await run({
-        ...proposed,
-        requestId: randomUUID(),
-        arguments: { mode: "reflect" },
-      })
-    ).text();
-    assert.equal(reflected.includes(apiKey), false);
+    assert.ok(!reflected.includes(apiKey));
     assert.match(reflected, /result_unavailable/);
+    const unknown = call(write, randomUUID(), { mode: "unknown" });
+    const uncertain = await invoke(first, "connections_write", unknown, true);
+    assert.match(JSON.stringify(uncertain), /outcome_unknown/);
+    await service.stop();
+    await service.start();
+    assert.deepEqual(
+      await invoke(first, "connections_write", unknown, true),
+      uncertain,
+    );
+    assert.equal(provider.executions.length, 6);
+    const refresh = {
+      grant_type: "refresh_token",
+      refresh_token: work.refresh_token,
+      resource: github,
+      scope: work.scope,
+    };
+    const renewed = await readTokens(await tokenRequest(origin, refresh));
+    assert.equal(renewed.scope, work.scope);
+    assert.equal((await tokenRequest(origin, refresh)).status, 400);
+    secrets.push(renewed.access_token, renewed.refresh_token);
+    const fresh = await connect(github, renewed.access_token);
+    t.after(() => fresh.close());
+    assert.match(
+      JSON.stringify(await invoke(fresh, "connections_receipt", { requestId })),
+      /account-1/,
+    );
+    assert.equal((await revoke(origin, work.refresh_token)).status, 200);
+    for (const token of [work.access_token, renewed.access_token])
+      assert.equal(
+        (await rpc(github, token, "connections_search", {})).status,
+        401,
+      );
+    assert.equal(
+      (
+        await tokenRequest(origin, {
+          ...refresh,
+          refresh_token: renewed.refresh_token,
+        })
+      ).status,
+      400,
+    );
+    assert.match(
+      JSON.stringify(
+        await invoke(second, "connections_receipt", { requestId }),
+      ),
+      /account-2/,
+    );
+    assert.match(
+      JSON.stringify(await invoke(third, "connections_receipt", { requestId })),
+      /account-3/,
+    );
+    for (const secret of secrets)
+      assert.equal(service.logs.join("").includes(secret), false);
+  },
+);
 
-    const largeId = randomUUID();
+await test(
+  "MCP pages Unicode results, recovers interrupted writes, and refuses queued work after revocation",
+  { timeout: 25000 },
+  async (t) => {
+    const provider = new ComposioFixture();
+    const service = await fixture(t, provider.handle);
+    const { origin } = service;
+    const github = origin + "/mcp/github";
+    const { access_token: token, refresh_token } = await enroll(
+      origin,
+      "github",
+      true,
+    );
+    const client = await connect(github, token);
+    t.after(() => client.close());
+    await invoke(client, "connections_search");
     const prefix = '{"account":"account-1","result":"';
     const echo = "x".repeat(8191 - prefix.length) + "🦉tail";
-    const large = await run({
-      ...proposed,
-      requestId: largeId,
-      arguments: { echo },
-    });
-    assert.match(await large.text(), /"kind":"paged"/);
-    const pageSchema = z.object({
+    const large = call(read, randomUUID(), { echo });
+    const recorded = await invoke(client, "connections_call", large);
+    assert.match(JSON.stringify(recorded), /"kind":"paged"/);
+    const page = z.object({
       result: z.object({
         kind: z.literal("page"),
         text: z.string(),
         nextCursor: z.string().nullable(),
       }),
     });
-    const page = await get(`/v1/calls?requestId=${largeId}&cursor=0`);
-    assert.equal(page.status, 200);
-    const firstPage = pageSchema.parse(await page.json()).result;
-    assert.equal(firstPage.nextCursor, "8191");
-    const secondPage = pageSchema.parse(
-      await (
-        await get(
-          `/v1/calls?requestId=${largeId}&cursor=${firstPage.nextCursor}`,
-        )
-      ).json(),
-    ).result;
-    assert.equal(firstPage.text.isWellFormed(), true);
-    assert.equal(secondPage.text.isWellFormed(), true);
-    assert.equal(secondPage.nextCursor, null);
-    assert.deepEqual(JSON.parse(firstPage.text + secondPage.text), {
+    const getPage = async (cursor: string) =>
+      page.parse(
+        await invoke(client, "connections_receipt", {
+          requestId: large.requestId,
+          cursor,
+        }),
+      ).result;
+    const first = await getPage("0");
+    assert.equal(first.nextCursor, "8191");
+    const last = await getPage(first.nextCursor);
+    assert.equal(last.nextCursor, null);
+    assert.ok(first.text.isWellFormed() && last.text.isWellFormed());
+    assert.deepEqual(JSON.parse(first.text + last.text), {
       account: "account-1",
       result: echo,
     });
 
-    const unknown = await run({
-      ...proposed,
-      requestId: randomUUID(),
-      arguments: { mode: "unknown" },
-    });
-    assert.match(await unknown.text(), /outcome_unknown/);
-    // Kill the serving process after the fixture receives the dispatch, before it responds.
-    let entered: () => void = () => {};
-    let release: () => void = () => {};
-    const dispatched = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    provider.onDispatch = async () => {
-      entered();
-      await held;
-    };
-    const interrupted = { ...proposed, requestId: randomUUID() };
-    const calling = run(interrupted).catch(() => null);
-    await dispatched;
+    function holdDispatch() {
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      provider.onDispatch = async () => {
+        entered.resolve();
+        await resume.promise;
+      };
+      return {
+        entered: entered.promise,
+        release: () => {
+          provider.onDispatch = undefined;
+          resume.resolve();
+        },
+      };
+    }
+    const interrupted = call(write);
+    const held = holdDispatch();
+    const sending = rpc(github, token, "connections_write", interrupted).catch(
+      () => null,
+    );
+    await held.entered;
     try {
       await service.stop("SIGKILL");
-      assert.equal(await calling, null);
+      assert.equal(await sending, null);
     } finally {
-      release();
-      provider.onDispatch = undefined;
-    }
-    // Existing databases can contain an uppercase UUID stored before normalization.
-    const prior = new DatabaseSync(service.database);
-    try {
-      prior
-        .prepare(
-          "UPDATE receipts SET request_id = upper(request_id) WHERE request_id = ?",
-        )
-        .run(requestId);
-    } finally {
-      prior.close();
+      held.release();
     }
     await service.start();
-    assert.deepEqual(await (await run(proposed)).json(), outcome);
-    const recovered = await run(interrupted);
-    assert.match(await recovered.text(), /dispatch_interrupted/);
-    assert.equal(provider.executions.length, 5);
-    assert.deepEqual(
-      await (await get(`/v1/calls?requestId=${requestId}`)).json(),
-      outcome,
+    assert.match(
+      JSON.stringify(
+        await invoke(client, "connections_write", interrupted, true),
+      ),
+      /dispatch_interrupted/,
     );
-
-    assert.equal((await get("/v1/actions")).status, 200);
-    const inFlight = Promise.withResolvers<void>();
-    const finish = Promise.withResolvers<void>();
-    provider.onDispatch = async () => {
-      inFlight.resolve();
-      await finish.promise;
-    };
-    const dispatch = run({ ...proposed, requestId: randomUUID() });
-    await inFlight.promise;
+    assert.equal(provider.executions.length, 2);
+    await invoke(client, "connections_search");
+    const active = holdDispatch();
+    const dispatch = rpc(github, token, "connections_write", call(write));
+    await active.entered;
     const queued = Array.from({ length: 8 }, () =>
-      run({ ...proposed, requestId: randomUUID() }),
+      rpc(github, token, "connections_write", call(write)),
     );
     try {
       const overflow = await Promise.race(queued);
-      assert.equal(overflow.status, 429);
-      assert.deepEqual(await overflow.json(), {
-        error: "too_many_pending_requests",
-      });
+      assert.match(await overflow.clone().text(), /too_many_pending_requests/);
+      assert.equal((await revoke(origin, refresh_token)).status, 200);
       assert.equal(
-        (await revoke(service.origin, github.refresh_token)).status,
-        200,
+        (
+          await rpc(github, token, "connections_receipt", {
+            requestId: large.requestId,
+          })
+        ).status,
+        401,
       );
-      assert.equal((await get(`/v1/calls?requestId=${requestId}`)).status, 401);
     } finally {
-      finish.resolve();
-      provider.onDispatch = undefined;
+      active.release();
     }
-    assert.equal((await dispatch).status, 401);
-    assert.deepEqual(
-      (await Promise.all(queued)).map(({ status }) => status).sort(),
-      [401, 401, 401, 401, 401, 401, 401, 429],
+    const responses = await Promise.all([dispatch, ...queued]);
+    const outcomes = await Promise.all(
+      responses.map((response) => response.text()),
     );
-    assert.equal(provider.executions.length, 6);
-    assert.equal((await get("/v1/actions")).status, 401);
-    assert.equal((await get("/v1/actions", slack.access_token)).status, 200);
+    assert.equal(
+      outcomes.filter((text) => text.includes("invalid_token")).length,
+      8,
+    );
+    assert.equal(provider.executions.length, 3);
   },
 );

@@ -146,6 +146,8 @@ export class ComposioFixture {
         items: [
           { ...tool, slug: `${toolkit.toUpperCase()}_READ_ACCOUNT` },
           { ...tool, slug: `${toolkit.toUpperCase()}_GET_NAME` },
+          { ...tool, slug: toolkit.toUpperCase() + "_CREATE_ISSUE" },
+          { ...tool, slug: toolkit.toUpperCase() + "_FORBIDDEN" },
           { ...tool, slug: "COMPOSIO_PROXY_EXECUTE" },
           { ...tool, slug: `${toolkit.toUpperCase()}_CUSTOM_API_CALL` },
           { ...tool, slug: "proxy" },
@@ -171,7 +173,7 @@ export class ComposioFixture {
       assert.match(
         action,
         new RegExp(
-          `^${account.toolkit.slug.toUpperCase()}_(?:READ_ACCOUNT|GET_NAME)$`,
+          `^${account.toolkit.slug.toUpperCase()}_(?:READ_ACCOUNT|GET_NAME|CREATE_ISSUE)$`,
         ),
       );
       this.executions.push({
