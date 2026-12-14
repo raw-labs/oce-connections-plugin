@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.4.0](https://github.com/raw-labs/oce-connections-plugin/compare/df4f430fdad5a78515d3272e766ea0e2e9e97875...v0.4.0) (2026-12-14)
+
+### Breaking changes
+
+* Import the deployed Streamable HTTP MCP URL in OCE. The Gateway runtime, Agent CLI, skill and image overlay have been retired.
+* Start with a fresh SQLite database and enroll accounts through OCE. The exact OAuth resource selects the connector and action policy.
+
+### Service
+
+* Discover, describe and execute approved reads. Writes require a separate tool, explicit action list and OAuth scope.
+* Bind each enrollment to a verified Composio account. Rotate refresh tokens and revoke grants independently.
+* Retrieve paged results and dispatch receipts. Repeated request IDs cannot replay an interrupted write.
+
+See the [operator guide and trial configuration](https://github.com/raw-labs/oce-connections-plugin/blob/v0.4.0/README.md).
+
 ## [0.3.1](https://github.com/raw-labs/openclaw-connections/compare/v0.3.0...v0.3.1) (2026-11-19)
 
 

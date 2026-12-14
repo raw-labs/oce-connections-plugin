@@ -1,6 +1,6 @@
 {
   "name": "@raw-labs/oce-connections-plugin",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "OCE Connections HTTPS service for remote MCP and Composio OAuth",
   "type": "module",
   "license": "MIT",
