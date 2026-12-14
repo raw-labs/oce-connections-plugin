@@ -1,50 +1,19 @@
 # Changelog
 
-## [0.4.0](https://github.com/raw-labs/oce-connections-plugin/compare/v0.3.1...v0.4.0) (2026-12-14)
+## [0.4.0](https://github.com/raw-labs/oce-connections-plugin/compare/df4f430fdad5a78515d3272e766ea0e2e9e97875...v0.4.0) (2026-12-14)
 
+### Breaking changes
 
-### ⚠ BREAKING CHANGES
+* Import the deployed Streamable HTTP MCP URL in OCE. The Gateway runtime, Agent CLI, skill and image overlay have been retired.
+* Start with a fresh SQLite database and enroll accounts through OCE. The exact OAuth resource selects the connector and action policy.
 
-* serve grant-specific tools and paged receipts over Streamable HTTP
-* bind consent and grants to registered MCP resources and action policies
-* retire CLI and image overlays for remote MCP
-* Start fresh with service-owned OAuth grants and SQLite, and enroll existing Gateway accounts again through OCE.
+### Service
 
-### Features
+* Discover, describe and execute approved reads. Writes require a separate tool, explicit action list and OAuth scope.
+* Bind each enrollment to a verified Composio account. Rotate refresh tokens and revoke grants independently.
+* Retrieve paged results and dispatch receipts. Repeated request IDs cannot replay an interrupted write.
 
-* bind consent and grants to registered MCP resources and action policies ([00993db](https://github.com/raw-labs/oce-connections-plugin/commit/00993db4e9c793ccf6b6f8ffef25647749577426))
-* bundle Connections for the OCE pilot ([af84f11](https://github.com/raw-labs/oce-connections-plugin/commit/af84f1129859f3142fc1c14ec9316ff7c24f174e))
-* enroll Composio accounts with confidential OAuth ([602b53c](https://github.com/raw-labs/oce-connections-plugin/commit/602b53ce00db46b17bef30493557588b1cb9d6a2))
-* expose Connections OAuth metadata and dev registration ([448a732](https://github.com/raw-labs/oce-connections-plugin/commit/448a732b1f63cfc674b82fd798347a40aecae482))
-* scope action dispatch and receipts to OAuth grants ([bf15d25](https://github.com/raw-labs/oce-connections-plugin/commit/bf15d25d53752ef0d39fb0e2a24bb339321c5416))
-* serve grant-specific tools and paged receipts over Streamable HTTP ([b1bbd68](https://github.com/raw-labs/oce-connections-plugin/commit/b1bbd688dc20b3e447177619cc0130176ffc62c6))
-* ship one native Connections CLI and skill ([5fe4c73](https://github.com/raw-labs/oce-connections-plugin/commit/5fe4c73ae6c6a56b799baeb6698028bccaa8d96a))
-
-
-### Bug Fixes
-
-* bound pending enrollments and dispatch work ([1ba4858](https://github.com/raw-labs/oce-connections-plugin/commit/1ba4858579160896615e0a5d0ca56105df59d56a))
-* pin enrollments to each OAuth client connector ([e055609](https://github.com/raw-labs/oce-connections-plugin/commit/e055609ca0827b81d856816e166660b595b35803))
-* preserve receipt identity and Unicode pages ([d928f6c](https://github.com/raw-labs/oce-connections-plugin/commit/d928f6caa71dfe40577370809d61eb9206846ff4))
-* require Composio callback proof for account enrollment ([ed8970e](https://github.com/raw-labs/oce-connections-plugin/commit/ed8970ec6caf64319d92ad79902453a763f691e9))
-* revoke action grants without waiting for dispatch ([c5f6161](https://github.com/raw-labs/oce-connections-plugin/commit/c5f61610556e7da3e71ac66213551f47a55f774d))
-* update Zod to the patched validation release ([4ea461c](https://github.com/raw-labs/oce-connections-plugin/commit/4ea461cfe48f187cdae69cad758760226a7b499c))
-* validate actions against the discovered catalog ([9a38ed9](https://github.com/raw-labs/oce-connections-plugin/commit/9a38ed9a368c30478e3563c6bf9fa05b3b93fee8))
-
-
-### Performance Improvements
-
-* index dispatch result expiry ([da8757a](https://github.com/raw-labs/oce-connections-plugin/commit/da8757a3efe011524c46a8eeb5b87db46252d26d))
-
-
-### Documentation
-
-* document managed MCP installation and the Connections trial ([04b0c5b](https://github.com/raw-labs/oce-connections-plugin/commit/04b0c5be7a68626b5a045a41d0badecbc3d33062))
-
-
-### Code Refactoring
-
-* retire CLI and image overlays for remote MCP ([df667e5](https://github.com/raw-labs/oce-connections-plugin/commit/df667e51bf57fbe47d107a98ef3047d789196bcf))
+See the [operator guide and trial configuration](https://github.com/raw-labs/oce-connections-plugin/blob/v0.4.0/README.md).
 
 ## [0.3.1](https://github.com/raw-labs/openclaw-connections/compare/v0.3.0...v0.3.1) (2026-11-19)
 
