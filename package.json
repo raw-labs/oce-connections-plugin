@@ -1,7 +1,7 @@
 {
   "name": "@raw-labs/oce-connections-plugin",
   "version": "0.3.1",
-  "description": "OCE Connections service and provider-neutral CLI",
+  "description": "OCE Connections HTTPS service for remote MCP and Composio OAuth",
   "type": "module",
   "license": "MIT",
   "author": {
@@ -16,21 +16,21 @@
     "dist",
     "assets/catalog.json",
     "assets/oauth.json",
-    "skills",
     "dev",
     "README.md",
     "RELEASING.md",
     "LICENSE",
     "NOTICE",
-    "THIRD_PARTY_NOTICES.md",
-    "cli",
-    "go.mod"
+    "THIRD_PARTY_NOTICES.md"
   ],
   "dependencies": {
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/server": "2.4.0",
     "@node-oauth/oauth2-server": "5.3.1",
     "zod": "4.6.6"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
     "@types/node": "24.10.13",
     "esbuild": "0.27.4",
     "prettier": "3.9.7",
@@ -44,8 +44,7 @@
     "format": "prettier --write .",
     "artifact": "pnpm build && mkdir -p .local && npm pack --pack-destination .local",
     "inspect:package": "node scripts/inspect-package.mjs",
-    "build:oce": "node dev/oce/stage.mjs",
-    "install:oce": "node dev/oce/install-overlay.mjs"
+    "start": "node dist/main.js"
   },
   "repository": {
     "type": "git",

@@ -2,7 +2,7 @@
 
 - OCE owns saved connections and agent grants. Connections owns OAuth issuance,
   exact account mappings and dispatch receipts. Composio owns downstream provider
-  credentials and execution. Use one provider-neutral CLI and skill.
+  credentials and execution. Use one provider-neutral remote MCP service.
 - Keep the project key in the Connections service. Bind consent completion to its
   originating browser ticket. Preserve exact account, subject, toolkit and auth
   configuration bindings. Resolve account authority from the validated grant.
@@ -16,7 +16,7 @@
   versioning, workflows and private package access. Preserve licenses and revisions
   in THIRD_PARTY_NOTICES.md.
 - Review changed files. Run `pnpm check`, `pnpm build` and relevant HTTPS service,
-  CLI and integration verification. Inspect the packed artifact and clean fixtures.
+  MCP and integration verification. Inspect the packed artifact and clean fixtures.
 - Use RAW Labs' Depot Linux ARM runners. Package versions come from package.json.
   Keep the GitHub Packages package private and use workflow tokens to publish.
   Public release tarballs are the unauthenticated download path.

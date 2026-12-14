@@ -19,5 +19,5 @@ See the predecessor's [host pin and archive checksum](https://github.com/raw-lab
 The successor uses [Zod](https://github.com/colinhacks/zod) (MIT) and
 [Node OAuth2 Server](https://github.com/node-oauth/node-oauth2-server) (MIT).
 
-The native CLI links the [Go standard library](https://go.dev/LICENSE) under
-the BSD 3-Clause license. The Go patch version is pinned in `go.mod`.
+The remote service uses the [MCP TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk)
+under the Apache License 2.0.
