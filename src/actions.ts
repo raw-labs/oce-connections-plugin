@@ -1,9 +1,8 @@
-import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
 import type { Action } from "./contracts.js";
 import type { ComposioCatalog } from "./catalog.js";
-import { body, HttpError, parameters, send } from "./http.js";
-import type { ConnectionsOAuth } from "./oauth.js";
+import { HttpError } from "./http.js";
+import { actionId, writeScope } from "./resources.js";
 import type { Queue } from "./queue.js";
 import { canonicalJson, parseJson } from "./shared/json.js";
 import {
@@ -15,94 +14,110 @@ import {
 } from "./store.js";
 import type { ConnectorProvider } from "./types/provider.js";
 
-const slug = z.string().regex(/^[A-Z][A-Z0-9_]{1,255}$/);
 const cursor = z
   .string()
   .regex(/^\d{1,9}$/)
-  .transform(Number)
   .optional();
-const searchQuery = z.strictObject({
-  q: z.string().max(500).optional(),
+export const searchQuery = z.strictObject({
+  query: z.string().max(500).optional(),
   cursor,
-  limit: z
-    .string()
-    .regex(/^(?:[1-9]|1[0-9]|2[0-5])$/)
-    .transform(Number)
-    .optional(),
+  limit: z.number().int().min(1).max(25).optional(),
 });
-const describeQuery = z.strictObject({ id: slug });
-const requestId = z.uuid().transform((value) => value.toLowerCase());
-const receiptQuery = z.strictObject({ requestId, cursor });
-const callSchema = z.strictObject({
-  actionId: slug,
+export const describeQuery = z.strictObject({ actionId });
+const requestId = z.uuid();
+export const receiptQuery = z.strictObject({ requestId, cursor });
+export const callSchema = z.strictObject({
+  actionId,
   version: z
     .string()
     .min(1)
     .max(200)
     .refine((value) => value !== "latest"),
   requestId,
-  arguments: z.unknown(),
+  arguments: z.record(z.string(), z.unknown()),
 });
+export type Access = {
+  grant: Grant;
+  revalidate: () => Promise<Grant>;
+};
+export function canWrite(grant: Grant) {
+  return (
+    grant.scope.split(" ").includes(writeScope) &&
+    grant.resource.writeActions.length > 0
+  );
+}
+
+function actionTool(grant: Grant, id: string) {
+  if (grant.resource.readActions.includes(id)) return "connections_call";
+  if (canWrite(grant) && grant.resource.writeActions.includes(id))
+    return "connections_write";
+}
+
 const maximumBody = 128 * 1024;
 const pageSize = 8192;
 
 export class Actions {
   constructor(
-    private readonly oauth: ConnectionsOAuth,
     private readonly store: Store,
     private readonly queue: Queue,
     private readonly catalog: ComposioCatalog,
     private readonly provider: ConnectorProvider,
   ) {}
 
-  async search(req: IncomingMessage, res: ServerResponse, url: URL) {
-    const input = parse(searchQuery, parameters(url.searchParams));
-    const grant = await this.oauth.access(req.headers.authorization);
+  async search(
+    { grant, revalidate }: Access,
+    input: z.infer<typeof searchQuery>,
+  ) {
     const signal = AbortSignal.timeout(30_000);
     await this.requireActive(grant, signal);
-    const actions = await this.catalog.actions(grant.connectorId, signal);
-    const words = (input.q ?? "").trim().toLowerCase().split(/\s+/);
-    const matching = actions.filter(({ name, description, id }) =>
-      words.every((word) =>
-        `${name} ${description} ${id}`.toLowerCase().includes(word),
-      ),
+    const actions = await this.catalog.actions(
+      grant.resource.connectorId,
+      signal,
     );
-    const start = input.cursor ?? 0;
+    const words = (input.query ?? "").trim().toLowerCase().split(/\s+/);
+    const matching = actions.filter(
+      ({ name, description, id }) =>
+        actionTool(grant, id) &&
+        words.every((word) =>
+          `${name} ${description} ${id}`.toLowerCase().includes(word),
+        ),
+    );
+    const start = Number(input.cursor ?? 0);
     const end = start + (input.limit ?? 10);
     const items = matching
       .slice(start, end)
       .map(({ inputSchema: _input, outputSchema: _output, ...action }) => ({
         ...action,
+        tool: actionTool(grant, action.id),
         description: action.description.slice(0, 500),
       }));
-    await this.oauth.access(req.headers.authorization);
-    send(res, 200, {
-      connector: grant.connectorId,
+    await revalidate();
+    return {
+      connector: grant.resource.connectorId,
       items,
       nextCursor: end < matching.length ? String(end) : null,
-    });
+    };
   }
 
-  async describe(req: IncomingMessage, res: ServerResponse, url: URL) {
-    const { id } = parse(describeQuery, parameters(url.searchParams));
-    const grant = await this.oauth.access(req.headers.authorization);
-    const action = this.catalogAction(grant, id);
+  async describe(
+    { grant, revalidate }: Access,
+    { actionId }: z.infer<typeof describeQuery>,
+  ) {
+    const tool = actionTool(grant, actionId);
+    if (!tool) throw new HttpError(404, "action_unavailable");
+    const action = this.catalogAction(grant, actionId);
     await this.requireActive(grant, AbortSignal.timeout(30_000));
-    await this.oauth.access(req.headers.authorization);
-    send(res, 200, { action });
+    await revalidate();
+    return { action, tool };
   }
 
-  async call(req: IncomingMessage, res: ServerResponse) {
-    const header = req.headers.authorization;
-    const grant = await this.oauth.access(header);
-    const raw = await body(req, "application/json", maximumBody);
-    let value: unknown;
-    try {
-      value = JSON.parse(raw);
-    } catch {
-      throw new HttpError(400, "invalid_request");
-    }
-    const input = parse(callSchema, value);
+  async call(
+    { grant, revalidate }: Access,
+    input: z.infer<typeof callSchema>,
+    tool: "connections_call" | "connections_write",
+  ) {
+    if (actionTool(grant, input.actionId) !== tool)
+      throw new HttpError(404, "action_unavailable");
     const args = parseJson(input.arguments, {
       maximumDepth: 80,
       maximumBytes: maximumBody,
@@ -113,12 +128,13 @@ export class Actions {
     });
     if (!args || typeof args !== "object" || Array.isArray(args))
       throw new HttpError(400, "invalid_arguments");
-    const { actionId, requestId, version } = input;
+    const { actionId, version } = input;
+    const requestId = input.requestId.toLowerCase();
     const requestHash = digest(
       canonicalJson({ actionId, version, arguments: args }),
     );
     const receipt = await this.queue.run(grant.id, async () => {
-      await this.oauth.access(header);
+      await revalidate();
       const existing = this.store.receipt(grant.id, requestId);
       if (existing) {
         if (existing.requestHash !== requestHash)
@@ -132,7 +148,7 @@ export class Actions {
 
       // Authority is checked again after provider I/O and before the durable claim.
       this.store.pruneResults();
-      await this.oauth.access(header);
+      await revalidate();
       const dispatch = { actionId, requestId, version, requestHash };
       if (!this.store.claimDispatch(grant.id, dispatch))
         throw new HttpError(401, "invalid_token");
@@ -171,20 +187,25 @@ export class Actions {
       this.store.finishDispatch(grant.id, requestId, completion);
       return { ...dispatch, ...completion };
     });
-    await this.oauth.access(header);
-    send(res, 200, presentReceipt(receipt));
+    await revalidate();
+    return presentReceipt(receipt);
   }
 
-  async receipt(req: IncomingMessage, res: ServerResponse, url: URL) {
-    const input = parse(receiptQuery, parameters(url.searchParams));
-    const grant = await this.oauth.access(req.headers.authorization);
-    const receipt = this.store.receipt(grant.id, input.requestId);
+  async receipt(
+    { grant, revalidate }: Access,
+    input: z.infer<typeof receiptQuery>,
+  ) {
+    await revalidate();
+    const receipt = this.store.receipt(grant.id, input.requestId.toLowerCase());
     if (!receipt) throw new HttpError(404, "receipt_unavailable");
-    send(res, 200, presentReceipt(receipt, input.cursor));
+    return presentReceipt(
+      receipt,
+      input.cursor === undefined ? undefined : Number(input.cursor),
+    );
   }
 
   private catalogAction(grant: Grant, id: string): Action {
-    const actions = this.catalog.cachedActions(grant.connectorId);
+    const actions = this.catalog.cachedActions(grant.resource.connectorId);
     if (!actions) throw new HttpError(409, "catalog_refresh_required");
     const action = actions.find((item) => item.id === id);
     if (!action) throw new HttpError(404, "action_unavailable");
@@ -196,12 +217,6 @@ export class Actions {
     if (account?.state !== "active")
       throw new HttpError(409, "account_unavailable");
   }
-}
-
-function parse<T extends z.ZodType>(schema: T, value: unknown): z.infer<T> {
-  const result = schema.safeParse(value);
-  if (!result.success) throw new HttpError(400, "invalid_request");
-  return result.data;
 }
 
 function presentReceipt(receipt: Receipt, cursor?: number) {
