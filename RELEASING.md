@@ -10,15 +10,13 @@ moving to the successor.
 maintains the changelog and tag. The bootstrap SHA starts the successor's
 first release notes after the fork point. Review the release PR after its required
 `verify` check passes. CI and publication run on RAW Labs' Depot Linux ARM
-runners with the pinned Node, pnpm and Go toolchains and the frozen lockfile.
+runners with the pinned Node and pnpm toolchains and the frozen lockfile.
 
 Run `pnpm check`, `pnpm build` and `pnpm inspect:package` locally. The tarball
-includes the built service, the CLI source, the skill, dev integration assets
-and notices. Install the public release tarball using npm to resolve the
-service's public dependencies. Build the native CLI from the included source
-with `CGO_ENABLED=0 go build -trimpath -buildvcs=false -o oce-connections ./cli`.
-Generate Linux image overlays from the source checkout using the
-[dev integration guide](dev/oce/README.md).
+includes the built remote MCP service, the catalog, OAuth constants, a sample
+configuration and notices. Install the public tarball with npm to resolve
+runtime dependencies. Follow the [operator guide](README.md) to start it.
+The OCE Plugins page imports the deployed HTTPS URL.
 
 The Release workflow verifies the tagged build and publishes the same tarball
 to the private GitHub Packages package and the public GitHub Release. It uses

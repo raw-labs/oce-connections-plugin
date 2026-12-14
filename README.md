@@ -1,156 +1,133 @@
 # OCE Connections
 
-OCE Connections is the OCE-native successor to [OpenClaw Connections](https://github.com/raw-labs/openclaw-connections).
-It provides a standalone HTTPS service, the `oce-connections` CLI, and an
-OpenClaw skill. OCE owns the saved connections and Agent grants. This service
-owns the binding to the exact Composio account. Composio holds the downstream
-credential and runs the actions.
+Run one HTTPS service and import its **Streamable HTTP MCP URL** in OCE.
+OCE saves each connection and grants an Agent access. Connections issues OAuth
+tokens, binds each grant to one Composio account and records dispatch receipts.
+Composio holds the provider credential. Agents need no installed executable,
+skill, provider key or account ID.
 
-An OCE user chooses a connection template, completes Composio-hosted consent
-in the same browser, and grants the saved connection to an Agent in OCE. Each
-enrollment has its own Composio subject and account. To give one Agent access to
-two accounts on the same provider, assign each account to its own configured
-plugin slot. Both slots use the same CLI and skill.
+## Run the service
 
-## Build and test
+Use Node.js 24.16+ and a fresh persistent SQLite database. The example exposes
+one read-only [Notion action](https://docs.composio.dev/toolkits/notion).
+Replace both example domains with your own.
 
-Use Node.js 24.16 or later, pnpm 10.33.0, the Go patch pinned in
-[`go.mod`](go.mod), and OpenSSL for the test certificate.
+```sh
+npm install --omit=dev https://github.com/raw-labs/oce-connections-plugin/releases/download/v0.4.0/raw-labs-oce-connections-plugin-0.4.0.tgz
+service=node_modules/@raw-labs/oce-connections-plugin
+mkdir -p .local/tls
+cp "$service/dev/service.example.json" .local/service.json
+# Configure the file, TLS and environment as described below before starting.
+node "$service/dist/main.js" .local/service.json
+```
+
+1. Route public HTTPS port 443 to the service's TLS listener on 8443. Preserve
+   the public Host and path. Use a trusted certificate covering the issuer and
+   every resource host. Discovery needs public DNS answers only, no redirects.
+   `GET /healthz` on the issuer returns `{"status":"ok"}`.
+2. In a dedicated Composio project, enable
+   [Callback identity verification](https://docs.composio.dev/reference/api-reference/connected-accounts#callback-identity-verification)
+   at `https://connections.example.com/oauth/complete`. Supply
+   `COMPOSIO_API_KEY` only to the service. The service resolves or creates a
+   managed OAuth configuration. To pin one, set `authConfigIds` by connector ID.
+   Enrollment requires verified OAuth consent. API-key-only connectors are excluded.
+3. Edit [the configuration](dev/service.example.json). Set `origin` to the
+   canonical issuer, use a [catalog](assets/catalog.json) connector ID, and
+   register the exact MCP URL in both `resources` and the client's `resources`.
+   Set `redirectUris` to OCE's callback URL. Supply a separate random secret
+   of at least 32 printable characters as `OCE_CONNECTIONS_CLIENT_SECRET`.
+4. Review each allowed action before listing its exact ID under `readActions`
+   or `writeActions`. Only put verified read-only operations in `readActions`.
+   The lists define the authority of each tool. OCE grants a whole tool at a time.
+   For narrower access, configure another resource with a smaller list. Policy
+   changes require fresh consent. Provider permissions still apply.
+
+## Connect in OCE
+
+For the bundle trial use Kubernetes, a dedicated Codex Agent, `occ-plugin`,
+a model API key, OCC TokenService and a compatible Sandbox and Credential Proxy
+for managed delivery. The same URL targets dedicated OpenClaw. Embedded Assistant
+cannot use imports. Keep HTTPS enforcement enabled. Verify the proxy enforces
+encrypted delivery before using real credentials. The pinned OpenShell docs
+flag a limitation on requiring TLS before substitution. The service accepts
+only TLS and cannot enforce a proxy's transport choices.
+
+1. In **Plugins**, import a remote MCP server by URL. Preview and publish
+   `https://connections.example.com/mcp/notion` in the trial Namespace.
+   This creates the plugin entry. OAuth registration is separate.
+2. Under **Credentials → Connection templates**, create an OAuth template using
+   **MCP discovery** (`mcp_discovery`) for the identical URL. Verify the values
+   below and save. Copy the displayed **Callback URL** exactly into the service
+   client registration and restart the service if it changed.
+3. Select **Register client**, use the client ID and secret configured above
+   with `client_secret_basic`, and allow only the discovered token URL.
+4. In the Agent's Namespace, sign in through the template and client. Finish
+   Composio consent in the same browser, then save the Credential Source.
+   In the Agent's plugin picker select **Managed**, this Source and the four
+   read tools below. Public discovery without a grant returns HTTP 401.
+5. Ask the Agent to search for `NOTION_WHO_AM_I`, describe it and call it
+   with the returned version. Check the receipt using the same request ID.
+
+| Trial setting                                       | Value                                               |
+| --------------------------------------------------- | --------------------------------------------------- |
+| Server URL and OAuth resource                       | `https://connections.example.com/mcp/notion`        |
+| Issuer                                              | `https://connections.example.com`                   |
+| Authorization, token and revocation paths on issuer | `/oauth/authorize`, `/oauth/token`, `/oauth/revoke` |
+| OCE callback for this issuer                        | `https://oce.example.com/oauth/callback`            |
+| Client ID and scope                                 | `oce-connections`, `connections.read`               |
+| Authorization parameters                            | Leave empty. The resource selects the connector.    |
+
+Sign in again for a second account and choose its Source independently.
+One Agent can select one managed Source per server. For simultaneous accounts,
+use distinct public hostnames on 443, each with its own resource URL, import,
+template and enrollment. Different paths on one host still share a credential
+destination in this OCE version. Do not share OAuth grants between URLs.
+
+## Tools and limits
+
+| Tool                   | Inputs and behavior                                                                                                                                       |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `connections_search`   | Optional `query`, `limit` and `cursor`. Lists allowed actions in the active account's toolkit. Refreshes the five-minute catalog after expiry or restart. |
+| `connections_describe` | `actionId`. Returns the schema, version and tool name. Search again on `catalog_refresh_required`.                                                        |
+| `connections_call`     | `actionId`, exact `version`, new UUID `requestId` and JSON object `arguments` up to 128 KiB. Runs reads only. Provider schemas are advisory.              |
+| `connections_receipt`  | `requestId`, optional `cursor`. For paged results follow `result.nextCursor` until null, concatenate `result.text` pages and parse the JSON.              |
+| `connections_write`    | Same inputs as call. Requires configured writes, both `connections.read` and `connections.write` scopes and tool enablement in OCE.                       |
+
+The service records a receipt before dispatch. Identical retries on one grant
+return the recorded outcome. Reusing a UUID with changed inputs fails. For
+`outcome_unknown`, check the receipt and reconcile with the provider before
+any further mutation. Interrupted dispatches are never automatically replayed.
+Results expire after seven days. Receipt IDs and outcomes persist. Protect the
+database, run one process per database and stop it before backup. The queue
+allows eight dispatches per grant and 128 operations overall.
+
+The issuer publishes `/.well-known/oauth-authorization-server`. Each MCP host
+serves `/.well-known/oauth-protected-resource` followed by its MCP path. Use
+authorization code with S256 PKCE and the exact resource for authorization,
+exchange and refresh. One enrollment per browser lasts up to ten minutes
+(32 pending per service). The browser ticket and Composio session proof
+must match the original subject, account, toolkit and auth configuration.
+Codes last two minutes, access tokens five minutes and rotating refresh tokens
+30 days. Revoke a grant via `/oauth/revoke`. An in-flight action can finish.
+Deleting the underlying account is a separate Composio operation.
+
+## Verify from source
+
+Use pnpm 10.33.0, Node.js 24.16+ and OpenSSL. Tests need loopback listeners.
 
 ```sh
 pnpm install --frozen-lockfile
 pnpm check
 pnpm build
 pnpm inspect:package
+# Optional, with dependencies installed at the OCE revision below
+OCE_CHECKOUT=/path/to/openclaw-enterprise pnpm test:oce
 ```
 
-`pnpm test` starts the built HTTPS service in child processes, drives its real
-OAuth endpoints with a test client, and runs the native CLI. The controlled
-Composio backend provides two GitHub accounts and a Slack account. The suite
-checks exact account binding, unauthorized actions and overrides, refresh and
-revocation, credential handling, and restart and interrupted-dispatch recovery.
-It also builds Linux ARM64 and AMD64 dev overlays and checks the generated
-request selectors and OAuth settings. The tests need permission to listen on
-loopback. They use temporary databases and a test CA, with ordinary HTTPS
-verification enabled.
+The local HTTPS suite uses the MCP SDK, two GitHub accounts and Slack against
+a controlled Composio backend. The optional test runs the actual importer,
+discovery, OAuth and managed tool selection code at
+`8d825459c1656a264e15188e2dd8ebbfbd7c3bca` with test DNS and local HTTPS routing.
+Neither test deploys an Agent or uses a live Composio account.
 
-## Run the HTTPS service
-
-From the checkout, after building:
-
-```sh
-mkdir -p .local/tls
-cp dev/service.example.json .local/service.json
-# Set the HTTPS origin, certificate paths and exact OCE callback URIs.
-# Supply COMPOSIO_API_KEY and the registered client secrets from your secret store.
-node dist/main.js .local/service.json
-```
-
-- The service binds to the configured host and port and serves TLS itself.
-  The public `origin` is the canonical OAuth issuer and Composio callback
-  origin. If using the sample OCE slot aliases, route each HTTPS origin to the
-  service and cover the issuer and each alias with valid TLS certificates.
-- Use a dedicated Composio project. Set its **Callback identity verification**
-  URL to `https://YOUR_CONNECTIONS_ISSUER/oauth/complete`. Composio requires
-  a public HTTPS URL for this project setting. The local test backend supplies
-  the same callback contract over loopback. [Composio callback verification](https://docs.composio.dev/reference/api-reference/connected-accounts#callback-identity-verification)
-- Set `COMPOSIO_API_KEY` only in the service environment. For each confidential
-  OAuth client, list its permitted `connectorIds`, full redirect URIs and the
-  environment variable that supplies its distinct secret. Use a random secret
-  of at least 32 printable characters. Register the redirect URI shown by OCE,
-  including any path or query. The service supports `client_secret_basic` and
-  `client_secret_post`.
-- The service uses the [fork's catalog](assets/catalog.json). Composio-managed
-  connectors reuse a matching enabled auth configuration or create one through
-  Composio. Use `authConfigIds` for existing OAuth auth configurations. New
-  enrollments require a Composio configuration that supports OAuth callback
-  verification. API-key-only setups cannot complete this flow.
-- Store the database on a private, persistent local volume. Run one service
-  process per database. Stop it before copying the file for backup. Treat the
-  database as sensitive because it holds account references and action results.
-
-The configured HTTPS origin is the issuer. Connections publishes RFC 8414
-metadata at `/.well-known/oauth-authorization-server`. Every template uses
-`GET /oauth/authorize` and supplies its `connector` separately in OCE
-`authorizationParameters`. Connections checks the connector against the
-registered client before creating a browser ticket and starting Composio
-consent. OCE supplies state and S256 PKCE. The callback needs both the
-original browser ticket and Composio's single-use session proof. The service
-redeems the proof for the enrolled subject and reads the account server-side.
-Only an active account matching the account ID, subject, toolkit and auth
-configuration can produce a code. Finish one enrollment at a time in each
-browser. An enrollment expires after ten minutes or sooner if Composio's setup
-expires. If verification fails after the proof is consumed, start a new
-enrollment. A service instance accepts up to 32 pending enrollments and one
-verification at a time per enrollment.
-
-`POST /oauth/token` exchanges a two-minute, single-use code for a five-minute
-access token and a 30-day rotating refresh token. Code and token values are
-stored as hashes. Losing a refresh exchange after consumption can require
-reconnecting. `POST /oauth/revoke` revokes the selected saved connection's
-token family without affecting another enrollment. Revocation takes effect
-immediately. An action already dispatched to the provider may finish. Queued
-actions and receipt reads require an active grant. OCE owns detaching an
-Agent from a saved connection.
-Composio project administration handles deletion of the underlying connected
-account, including orphaned or abandoned enrollments.
-
-## Use the CLI
-
-The [Connections skill](skills/connections/SKILL.md) describes the workflow.
-In OCE, use `--slot NAME` for the assigned account and let OpenShell resolve
-the corresponding environment placeholder on the permitted HTTPS request.
-
-```sh
-oce-connections --slot github-work actions --query 'list repositories'
-oce-connections --slot github-work describe ACTION
-oce-connections --slot github-work run ACTION --version VERSION --request-id UUID < arguments.json
-oce-connections --slot github-work receipt UUID
-```
-
-For direct development, the built binary is `.local/oce-connections`.
-It reads `OCE_CONNECTIONS_URL` and `OCE_CONNECTIONS_TOKEN` by default. For
-`--slot github-work`, the variables are `OCE_CONNECTIONS_GITHUB_WORK_URL`
-and `OCE_CONNECTIONS_GITHUB_WORK_TOKEN`. Use access tokens from a test OAuth
-client. The test suite is a repeatable example of that flow. For a private
-test CA, set `OCE_CONNECTIONS_CA_FILE` to its PEM certificate.
-
-The Bearer grant selects the account for search, description, execution and
-receipt lookup. Discovery uses the active account's toolkit and excludes
-deprecated actions, custom actions and known raw proxy actions. The service
-caches the toolkit catalog for five minutes. Run `actions` to populate it.
-After expiry or restart, `describe` and new `run` calls return
-`catalog_refresh_required` until discovery repopulates it. Unknown actions,
-stale versions and invalid call envelopes are rejected before provider I/O.
-Downstream provider scopes and resource permissions apply when Composio executes
-the action. The service checks the current account binding and exact action
-version before constructing the upstream request. It accepts bounded JSON
-arguments and treats provider schemas as advisory.
-
-A request UUID is scoped to one grant. Reusing it with the same action,
-version and arguments retrieves the prior outcome. Different arguments with
-the same UUID are rejected. A receipt is committed before dispatch. If the
-service loses a response or is interrupted during dispatch, the outcome
-remains `outcome_unknown` and the request is never automatically replayed.
-Use `receipt` and reconcile the provider-side outcome before another
-mutation. Result data is available for seven days. Large results are paged.
-Request IDs and outcomes remain so the service can refuse replays.
-An instance accepts up to eight active or queued dispatches per grant and
-128 total queued or active operations in the dispatch and auth-config queue.
-Excess dispatches return `too_many_pending_requests` before any provider I/O.
-
-## OCE development integration
-
-See the [dev image and registration guide](dev/oce/README.md). The bundle
-includes the native Linux CLI, skill, manual OAuth templates, single-slot
-plugin registrations, and exact native HTTP request selectors. The dev overlay
-installs them into the pinned OCE checkout and builds the worker placeholder
-allowlist. The target is a dedicated OpenClaw Harness on Kubernetes with
-OpenShell Bearer delivery. The pinned OpenShell path cannot enforce HTTPS
-before substitution, so the overlay refuses Connections credential deployment
-until a qualified transport is available.
-
-The service starts with a fresh SQLite database. Existing Gateway plugin
-state stays in the predecessor and accounts are enrolled again through OCE.
-See [packaging and release details](RELEASING.md) and
-[third-party notices](THIRD_PARTY_NOTICES.md).
+See [releases](RELEASING.md) and [third-party notices](THIRD_PARTY_NOTICES.md).
