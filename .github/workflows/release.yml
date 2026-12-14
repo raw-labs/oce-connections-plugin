@@ -68,6 +68,15 @@ jobs:
           node-version: 24.19.0
           registry-url: https://npm.pkg.github.com
           scope: "@raw-labs"
+      - name: Require a private registry destination before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          visibility=$(gh api "orgs/${GITHUB_REPOSITORY_OWNER}/packages/npm/oce-connections-plugin" --jq '.visibility')
+          if [[ "$visibility" != private ]]; then
+            echo "::error::Registry visibility is $visibility. A private package is required before publishing."
+            exit 1
+          fi
       - name: Publish verified tarball
         run: |
           version=$(node -p 'require("./package.json").version')
@@ -75,9 +84,8 @@ jobs:
           if npm pack "@raw-labs/oce-connections-plugin@$version" --json --pack-destination .local/registry > .local/registry-result.json; then
             cmp .local/*.tgz .local/registry/*.tgz
           else
-            # npm reports E404 for a missing package, ETARGET for a missing
-            # version of an existing package. Auth/transport failures stay fatal.
-            node -e 'if (!["E404", "ETARGET"].includes(require("./.local/registry-result.json").error?.code)) process.exit(1)'
+            # Only a missing version on an existing private package permits publication.
+            node -e 'if (require("./.local/registry-result.json").error?.code !== "ETARGET") process.exit(1)'
             npm publish .local/*.tgz
           fi
         env:

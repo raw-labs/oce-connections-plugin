@@ -20,7 +20,9 @@ The OCE Plugins page imports the deployed HTTPS URL.
 
 The Release workflow verifies the tagged build and publishes the same tarball
 to the private GitHub Packages package and the public GitHub Release. It uses
-the workflow token and checks private visibility and repository linkage.
+the workflow token. The registry package must already exist and report private
+visibility before publication. A missing or non-private package stops the job.
+After publishing, the workflow checks visibility, repository linkage and bytes.
 Public release archives require no registry credentials to download.
 
 A failed publication can be resumed from the Release workflow with the
