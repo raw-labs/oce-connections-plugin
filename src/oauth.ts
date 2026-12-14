@@ -2,7 +2,14 @@ import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import OAuth2Server from "@node-oauth/oauth2-server";
 import { z } from "zod";
-import oauthProtocol from "../assets/oauth.json" with { type: "json" };
+import { isDeepStrictEqual } from "node:util";
+import {
+  allowsScope,
+  endpoint,
+  grantScope,
+  readScope,
+  type Resource,
+} from "./resources.js";
 import type { ComposioCatalog } from "./catalog.js";
 import { body, HttpError, parameters, redirect, send } from "./http.js";
 import type { Queue } from "./queue.js";
@@ -18,9 +25,9 @@ export interface ClientRegistration {
   id: string;
   secret: string;
   redirectUris: string[];
-  connectorIds: string[];
+  resources: string[];
 }
-const { scope } = oauthProtocol;
+
 const lifetime = 10 * 60;
 const browserCookieName = "__Host-connections-enrollment";
 const callbackQuery = z.strictObject({
@@ -34,6 +41,7 @@ const clientFields = {
 const tokenRequest = z.discriminatedUnion("grant_type", [
   z.strictObject({
     ...clientFields,
+    resource: endpoint,
     grant_type: z.literal("authorization_code"),
     code: oauthCredential,
     code_verifier: z.string().regex(/^[A-Za-z0-9._~-]{43,128}$/),
@@ -41,13 +49,15 @@ const tokenRequest = z.discriminatedUnion("grant_type", [
   }),
   z.strictObject({
     ...clientFields,
+    resource: endpoint,
     grant_type: z.literal("refresh_token"),
     refresh_token: oauthCredential,
-    scope: z.literal(scope).optional(),
+    scope: grantScope.optional(),
   }),
 ]);
 const revokeRequest = z.strictObject({
   ...clientFields,
+  resource: endpoint.optional(),
   token: z.string().min(1).max(2048),
   token_type_hint: z.string().max(80).optional(),
 });
@@ -64,21 +74,20 @@ export class ConnectionsOAuth {
 
   constructor(
     clients: ClientRegistration[],
+    private readonly resources: Resource[],
+    private readonly issuer: string,
     private readonly store: Store,
     private readonly queue: Queue,
     private readonly catalog: ComposioCatalog,
     private readonly provider: ConnectorProvider,
     private readonly authConfigIds: Record<string, string>,
   ) {
-    for (const client of clients) {
-      if (
-        client.connectorIds.some(
-          (id) => !catalog.connectors.some((item) => item.id === id),
-        )
-      )
-        throw new Error("Unknown connector in OAuth client registration.");
-      this.#clients.set(client.id, client);
+    for (const resource of resources) {
+      const connector = catalog.connector(resource.connectorId);
+      if (connector.auth.kind !== "managed")
+        throw new Error("MCP enrollment requires a verified OAuth connector.");
     }
+    for (const client of clients) this.#clients.set(client.id, client);
     const model: OAuth2Server.AuthorizationCodeModel &
       OAuth2Server.RefreshTokenModel = {
       getClient: async (id, secret) => {
@@ -88,7 +97,7 @@ export class ConnectionsOAuth {
           ? this.client(id)
           : false;
       },
-      validateScope: async () => [scope],
+      validateScope: async (_user, _client, scopes) => scopes ?? false,
       validateRedirectUri: async (uri, client) =>
         this.#clients.get(client.id)?.redirectUris.includes(uri) === true,
       saveAuthorizationCode: async (code, client, user) => {
@@ -107,18 +116,16 @@ export class ConnectionsOAuth {
       },
       getAuthorizationCode: async (value) => {
         const code = store.code(value);
-        const client =
-          code &&
-          this.enabledGrant(code.grantId, code.clientId) &&
-          this.client(code.clientId);
-        return code && client
+        const grant = code && this.enabledGrant(code.grantId, code.clientId);
+        const client = grant && this.client(grant.clientId);
+        return code && grant && client
           ? {
               authorizationCode: value,
               expiresAt: new Date(code.expiresAt),
               redirectUri: code.redirectUri,
               codeChallenge: code.challenge,
               codeChallengeMethod: "S256",
-              scope: [scope],
+              scope: grant.scope.split(" "),
               client,
               user: { grantId: code.grantId },
             }
@@ -150,15 +157,13 @@ export class ConnectionsOAuth {
         requested.every((item) => token.scope?.includes(item)),
       getAccessToken: async (value) => {
         const token = store.credential("access", value);
-        const client =
-          token &&
-          this.enabledGrant(token.grantId, token.clientId) &&
-          this.client(token.clientId);
-        return token && client
+        const grant = token && this.enabledGrant(token.grantId, token.clientId);
+        const client = grant && this.client(grant.clientId);
+        return token && grant && client
           ? {
               accessToken: value,
               accessTokenExpiresAt: new Date(token.expiresAt),
-              scope: [scope],
+              scope: grant.scope.split(" "),
               client,
               user: { grantId: token.grantId },
             }
@@ -166,15 +171,13 @@ export class ConnectionsOAuth {
       },
       getRefreshToken: async (value) => {
         const token = store.credential("refresh", value);
-        const client =
-          token &&
-          this.enabledGrant(token.grantId, token.clientId) &&
-          this.client(token.clientId);
-        return token && client
+        const grant = token && this.enabledGrant(token.grantId, token.clientId);
+        const client = grant && this.client(grant.clientId);
+        return token && grant && client
           ? {
               refreshToken: value,
               refreshTokenExpiresAt: new Date(token.expiresAt),
-              scope: [scope],
+              scope: grant.scope.split(" "),
               client,
               user: { grantId: token.grantId },
             }
@@ -194,7 +197,10 @@ export class ConnectionsOAuth {
     const grant = this.store.grant(id, clientId);
     if (
       grant &&
-      this.#clients.get(clientId)?.connectorIds.includes(grant.connectorId)
+      this.#clients.get(clientId)?.resources.includes(grant.resource.url) &&
+      this.resources.some((resource) =>
+        isDeepStrictEqual(resource, grant.resource),
+      )
     )
       return grant;
   }
@@ -253,24 +259,21 @@ export class ConnectionsOAuth {
   }
 
   async authorize(url: URL, response: ServerResponse) {
-    const { connector: connectorId, ...query } = parameters(url.searchParams);
-    const input = authorizationSchema.safeParse(query);
-    if (
-      !connectorId ||
-      !/^[a-z0-9_]{1,80}$/.test(connectorId) ||
-      !input.success
-    )
-      throw new HttpError(400, "invalid_request");
+    const input = authorizationSchema.safeParse(parameters(url.searchParams));
+    if (!input.success) throw new HttpError(400, "invalid_request");
     const request = input.data;
     const client = this.#clients.get(request.client_id);
     if (!client?.redirectUris.includes(request.redirect_uri))
       throw new HttpError(400, "invalid_client");
-    if (!client.connectorIds.includes(connectorId))
-      throw new HttpError(400, "unauthorized_client");
-    const connector = this.catalog.connectors.find(
-      ({ id }) => id === connectorId,
+    const resource = this.resources.find(
+      (item) => item.url === request.resource,
     );
-    if (!connector) throw new HttpError(404, "unknown_connector");
+    if (!resource || !client.resources.includes(request.resource))
+      throw new HttpError(400, "invalid_target");
+    if (!allowsScope(resource, request.scope))
+      throw new HttpError(400, "invalid_scope");
+    const { connectorId } = resource;
+    const connector = this.catalog.connector(connectorId);
 
     const id = randomUUID();
     const subjectId = `oce_connections_${id}`;
@@ -279,12 +282,15 @@ export class ConnectionsOAuth {
     if (
       !this.store.startEnrollment(id, {
         request,
-        connectorId,
+        resource,
         expiresAt,
         ticketHash: digest(ticket),
       })
     ) {
-      redirect(response, oauthFailure(request, "temporarily_unavailable"));
+      redirect(
+        response,
+        oauthFailure(this.issuer, request, "temporarily_unavailable"),
+      );
       return;
     }
     const signal = AbortSignal.timeout(45_000);
@@ -292,8 +298,6 @@ export class ConnectionsOAuth {
       ? this.authConfigIds[connectorId]
       : undefined;
     try {
-      if (!configuredId && connector.auth.kind === "custom")
-        throw new HttpError(503, "connector_unconfigured");
       const authConfigurationId =
         configuredId ??
         (await this.queue.run(`toolkit:${connector.toolkitSlug}`, () =>
@@ -319,7 +323,10 @@ export class ConnectionsOAuth {
       response.setHeader("set-cookie", enrollmentCookie(`${id}.${ticket}`));
       redirect(response, setup.connectUrl);
     } catch {
-      redirect(response, oauthFailure(request, "temporarily_unavailable"));
+      redirect(
+        response,
+        oauthFailure(this.issuer, request, "temporarily_unavailable"),
+      );
     }
   }
 
@@ -341,11 +348,17 @@ export class ConnectionsOAuth {
       throw new HttpError(409, "enrollment_in_progress");
     this.#verifying.add(id);
     try {
-      const { binding, connectorId, request, ticketHash } = pending;
+      const { binding, request, ticketHash } = pending;
       const client = this.#clients.get(request.client_id);
+      const resource = this.resources.find(
+        (item) => item.url === request.resource,
+      );
       if (
         !client?.redirectUris.includes(request.redirect_uri) ||
-        !client.connectorIds.includes(connectorId)
+        !client.resources.includes(request.resource) ||
+        !resource ||
+        !isDeepStrictEqual(resource, pending.resource) ||
+        !allowsScope(resource, request.scope)
       )
         throw new HttpError(400, "unauthorized_client");
       // Composio activates only the session whose subject matches this browser's enrollment.
@@ -358,7 +371,7 @@ export class ConnectionsOAuth {
       res.setHeader("set-cookie", enrollmentCookie(""));
       const account = await this.provider.inspectAccount(binding, signal);
       if (account?.state !== "active") {
-        redirect(res, oauthFailure(request, "access_denied"));
+        redirect(res, oauthFailure(this.issuer, request, "access_denied"));
         return;
       }
 
@@ -377,7 +390,13 @@ export class ConnectionsOAuth {
             handle: () => ({
               grantId: id,
               ticketHash,
-              grant: { id, clientId: request.client_id, connectorId, binding },
+              grant: {
+                id,
+                clientId: request.client_id,
+                resource,
+                scope: request.scope,
+                binding,
+              },
             }),
           },
         },
@@ -385,7 +404,9 @@ export class ConnectionsOAuth {
       const location = result.get("location");
       if (typeof location !== "string")
         throw new HttpError(500, "server_error");
-      redirect(res, location);
+      const callbackUrl = new URL(location);
+      callbackUrl.searchParams.set("iss", this.issuer);
+      redirect(res, callbackUrl.href);
     } finally {
       this.#verifying.delete(id);
     }
@@ -404,6 +425,23 @@ export class ConnectionsOAuth {
     const input = tokenRequest.safeParse(fields);
     if (!input.success) throw new HttpError(400, "invalid_request");
     const credentials = this.authenticateClient(request, input.data);
+    const data = input.data;
+    const source =
+      data.grant_type === "authorization_code"
+        ? this.store.code(data.code)
+        : this.store.credential("refresh", data.refresh_token);
+    const grant =
+      source && this.enabledGrant(source.grantId, credentials.client_id);
+    if (!grant) throw new HttpError(400, "invalid_grant");
+    if (grant.resource.url !== data.resource)
+      throw new HttpError(400, "invalid_target");
+    if (
+      data.grant_type === "refresh_token" &&
+      data.scope !== undefined &&
+      data.scope.split(" ").sort().join(" ") !==
+        grant.scope.split(" ").sort().join(" ")
+    )
+      throw new HttpError(400, "invalid_scope");
     const result = new OAuth2Server.Response();
     try {
       await this.#server.token(
@@ -437,11 +475,16 @@ export class ConnectionsOAuth {
     if (!input.success) throw new HttpError(400, "invalid_request");
     const { client_id } = this.authenticateClient(request, input.data);
     const id = this.store.revocationTarget(client_id, input.data.token);
-    if (id) this.store.revokeGrant(id, client_id);
+    if (
+      id &&
+      (!input.data.resource ||
+        this.store.grant(id, client_id)?.resource.url === input.data.resource)
+    )
+      this.store.revokeGrant(id, client_id);
     send(response, 200);
   }
 
-  async access(header: string | undefined) {
+  async access(header: string | undefined, resource: string) {
     if (!/^Bearer [A-Za-z0-9_-]{1,256}$/i.test(header ?? ""))
       throw new HttpError(401, "invalid_token");
     try {
@@ -452,11 +495,11 @@ export class ConnectionsOAuth {
           query: {},
         }),
         new OAuth2Server.Response(),
-        { scope: [scope] },
+        { scope: [readScope] },
       );
       const { grantId } = userSchema.parse(token.user);
       const grant = this.enabledGrant(grantId, token.client.id);
-      if (grant) return grant;
+      if (grant?.resource.url === resource) return grant;
     } catch (error) {
       if (!(error instanceof OAuth2Server.InvalidTokenError)) throw error;
     }
@@ -481,10 +524,12 @@ function enrollmentCookie(value: string) {
 }
 
 function oauthFailure(
+  issuer: string,
   request: { redirect_uri: string; state: string },
   code: string,
 ) {
   const location = new URL(request.redirect_uri);
+  location.searchParams.set("iss", issuer);
   location.searchParams.set("error", code);
   location.searchParams.set("state", request.state);
   return location.href;

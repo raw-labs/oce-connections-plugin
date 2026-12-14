@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import oauthProtocol from "../assets/oauth.json" with { type: "json" };
+import { endpoint, grantScope, resourceSchema } from "./resources.js";
 import { bindingSchema } from "./contracts.js";
 
 export const digest = (value: string) =>
@@ -14,13 +14,14 @@ export const authorizationSchema = z.strictObject({
   code_challenge: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
   code_challenge_method: z.literal("S256"),
   state: z.string().regex(/^[\x21-\x7e]{1,2048}$/),
-  scope: z.literal(oauthProtocol.scope).optional(),
+  resource: endpoint,
+  scope: grantScope,
 });
 export type Authorization = z.infer<typeof authorizationSchema>;
 
 const enrollmentSchema = z.object({
   ticketHash: z.string(),
-  connectorId: z.string(),
+  resource: resourceSchema,
   request: authorizationSchema,
   expiresAt: z.number(),
   binding: bindingSchema.nullable(),
@@ -30,7 +31,8 @@ type Enrollment = z.infer<typeof enrollmentSchema>;
 export const grantSchema = z.object({
   id: z.uuid(),
   clientId: z.string(),
-  connectorId: z.string(),
+  resource: resourceSchema,
+  scope: grantScope,
   binding: bindingSchema,
 });
 export type Grant = z.infer<typeof grantSchema>;
@@ -80,11 +82,11 @@ export class Store {
         PRAGMA foreign_keys = ON;
         BEGIN EXCLUSIVE;
         CREATE TABLE IF NOT EXISTS enrollments (
-          id TEXT PRIMARY KEY, ticket_hash TEXT NOT NULL, connector_id TEXT NOT NULL,
+          id TEXT PRIMARY KEY, ticket_hash TEXT NOT NULL, resource TEXT NOT NULL,
           request TEXT NOT NULL, expires_at INTEGER NOT NULL, binding TEXT
         ) STRICT;
         CREATE TABLE IF NOT EXISTS grants (
-          id TEXT PRIMARY KEY, client_id TEXT NOT NULL, connector_id TEXT NOT NULL,
+          id TEXT PRIMARY KEY, client_id TEXT NOT NULL, resource TEXT NOT NULL, scope TEXT NOT NULL,
           account_id TEXT UNIQUE NOT NULL, binding TEXT NOT NULL, revoked_at INTEGER
         ) STRICT;
         CREATE TABLE IF NOT EXISTS codes (
@@ -141,13 +143,13 @@ export class Store {
     return (
       this.#db
         .prepare(
-          `INSERT INTO enrollments (id, ticket_hash, connector_id, request, expires_at)
+          `INSERT INTO enrollments (id, ticket_hash, resource, request, expires_at)
            SELECT ?, ?, ?, ?, ? WHERE (SELECT count(*) FROM enrollments) < ?`,
         )
         .run(
           id,
           enrollment.ticketHash,
-          enrollment.connectorId,
+          JSON.stringify(enrollment.resource),
           JSON.stringify(enrollment.request),
           enrollment.expiresAt,
           maximumPendingEnrollments,
@@ -170,7 +172,7 @@ export class Store {
   enrollment(id: string, ticket: string): Enrollment | undefined {
     const row = this.#db
       .prepare(
-        `SELECT ticket_hash AS ticketHash, connector_id AS connectorId, request,
+        `SELECT ticket_hash AS ticketHash, resource, request,
         expires_at AS expiresAt, binding FROM enrollments
         WHERE id = ? AND ticket_hash = ? AND expires_at > ?`,
       )
@@ -179,6 +181,7 @@ export class Store {
     return enrollmentSchema.parse({
       ...row,
       request: JSON.parse(z.string().parse(row.request)),
+      resource: JSON.parse(z.string().parse(row.resource)),
       binding:
         row.binding === null ? null : JSON.parse(z.string().parse(row.binding)),
     });
@@ -198,11 +201,12 @@ export class Store {
         .run(grant.id, ticketHash, Date.now());
       if (consumed.changes !== 1) return false;
       this.#db
-        .prepare("INSERT INTO grants VALUES (?, ?, ?, ?, ?, NULL)")
+        .prepare("INSERT INTO grants VALUES (?, ?, ?, ?, ?, ?, NULL)")
         .run(
           grant.id,
           grant.clientId,
-          grant.connectorId,
+          JSON.stringify(grant.resource),
+          grant.scope,
           grant.binding.accountId,
           JSON.stringify(grant.binding),
         );
@@ -283,13 +287,14 @@ export class Store {
   grant(id: string, clientId: string): Grant | undefined {
     const row = this.#db
       .prepare(
-        "SELECT id, client_id AS clientId, connector_id AS connectorId, binding FROM grants WHERE id = ? AND client_id = ? AND revoked_at IS NULL",
+        "SELECT id, client_id AS clientId, resource, scope, binding FROM grants WHERE id = ? AND client_id = ? AND revoked_at IS NULL",
       )
       .get(id, clientId);
     return (
       row &&
       grantSchema.parse({
         ...row,
+        resource: JSON.parse(z.string().parse(row.resource)),
         binding: JSON.parse(z.string().parse(row.binding)),
       })
     );
