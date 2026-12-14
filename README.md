@@ -10,15 +10,19 @@ skill, provider key or account ID.
 
 Use Node.js 24.16+ and a fresh persistent SQLite database. The example exposes
 one read-only [Notion action](https://docs.composio.dev/toolkits/notion).
-Replace both example domains with your own.
+Replace both example domains with your own. Build the tagged service with
+pnpm 10.33.0. The v0.4.0 registry visibility check blocked attachment of
+the installable tarball to the GitHub Release.
 
 ```sh
-npm install --omit=dev https://github.com/raw-labs/oce-connections-plugin/releases/download/v0.4.0/raw-labs-oce-connections-plugin-0.4.0.tgz
-service=node_modules/@raw-labs/oce-connections-plugin
+git clone --branch v0.4.0 --depth 1 https://github.com/raw-labs/oce-connections-plugin.git
+cd oce-connections-plugin
+pnpm install --frozen-lockfile
+pnpm build
 mkdir -p .local/tls
-cp "$service/dev/service.example.json" .local/service.json
+cp dev/service.example.json .local/service.json
 # Configure the file, TLS and environment as described below before starting.
-node "$service/dist/main.js" .local/service.json
+node dist/main.js .local/service.json
 ```
 
 1. Route public HTTPS port 443 to the service's TLS listener on 8443. Preserve

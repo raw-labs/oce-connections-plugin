@@ -25,6 +25,11 @@ visibility before publication. A missing or non-private package stops the job.
 After publishing, the workflow checks visibility, repository linkage and bytes.
 Public release archives require no registry credentials to download.
 
+For v0.4.0, GitHub reported public registry visibility after the first
+publication. The workflow stopped before attaching the release archive.
+Use the [tagged build instructions](README.md#run-the-service) for this version.
+Future registry publication requires a private destination.
+
 A failed publication can be resumed from the Release workflow with the
 existing tag. Published versions and archives are immutable. Consumer
 workflows need `packages: read` and access to the package in its **Manage
